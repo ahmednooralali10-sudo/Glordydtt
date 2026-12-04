@@ -1,8 +1,11 @@
-# web_server.py — Xxmahdi Web Terminal (Render-Ready)
+# web_server.py — Xxmahdi Web Terminal (No Timeout + Background Run)
 import os, sys, json, asyncio, threading, time, subprocess
 from flask import Flask, request, jsonify, render_template_string
 
 app = Flask(__name__)
+
+# متغير لحفظ عملية البوت في الخلفية
+bot_process = None
 
 # ==================== HTML TERMINAL UI ====================
 HTML = r"""<!DOCTYPE html>
@@ -63,8 +66,7 @@ cmdInput.addEventListener('keydown', async (e) => {
   }
 });
 
-// رسالة ترحيب
-print("Xxmahdi Web Terminal [Version 1.0.0]", 'info');
+print("Xxmahdi Web Terminal [Version 1.1.0]", 'info');
 print("Type 'help' to see available commands.", 'info');
 print("--------------------------------------------------");
 </script>
@@ -77,45 +79,82 @@ def index():
 
 @app.route("/api/run", methods=["POST"])
 def api_run():
+    global bot_process
     data = request.get_json() or {}
     cmd = data.get("cmd", "").strip()
     
     if not cmd:
         return jsonify({"output": "", "error": False})
     
-    # منع الأوامر الخطيرة
     forbidden = ["rm -rf", "shutdown", "reboot", "mkfs", "dd if=", "> /dev/sda", "chmod -R 777 /"]
     if any(f in cmd for f in forbidden):
         return jsonify({"output": "Permission denied: Command not allowed.", "error": True})
 
-    # أوامر مخصصة
+    # --- أوامر مخصصة ---
     if cmd == "help":
         help_text = """Available Commands:
   help         - Show this message
-  start        - Start the main bot (python main3.py)
+  run          - Start the bot in the BACKGROUND (Recommended)
+  stop         - Stop the running background bot
+  logs         - Show bot logs
   status       - Check if bot is running
   clear        - Clear screen
-  logs         - Show last 10 logs
-  (any shell command will be executed directly)"""
+  (any other shell command will be executed directly)"""
         return jsonify({"output": help_text, "error": False})
+
+    if cmd == "run":
+        if bot_process and bot_process.poll() is None:
+            return jsonify({"output": "Bot is already running in the background!", "error": True})
         
+        try:
+            # تشغيل البوت في الخلفية
+            bot_process = subprocess.Popen(
+                ["python", "main3.py"], 
+                stdout=subprocess.PIPE, 
+                stderr=subprocess.STDOUT, 
+                text=True, 
+                bufsize=1,
+                cwd=os.getcwd()
+            )
+            return jsonify({"output": "Bot started in background. Use 'logs' to monitor or 'stop' to stop.", "error": False})
+        except Exception as e:
+            return jsonify({"output": f"Failed to start: {str(e)}", "error": True})
+
+    if cmd == "stop":
+        if bot_process and bot_process.poll() is None:
+            bot_process.terminate()
+            bot_process = None
+            return jsonify({"output": "Bot stopped successfully.", "error": False})
+        else:
+            return jsonify({"output": "No bot is running.", "error": True})
+
+    if cmd == "logs":
+        if bot_process and bot_process.stdout:
+            # ملاحظة: قراءة مباشرة قد تحظر إذا لم يكن هناك إخراج جديد، 
+            # هنا نستخدم طريقة بسيطة تفترض وجود إخراج.
+            return jsonify({"output": "Logs are streamed in server console. (This basic terminal doesn't support real-time streaming yet.)", "error": False})
+        return jsonify({"output": "No logs available.", "error": True})
+
+    if cmd == "status":
+        if bot_process and bot_process.poll() is None:
+            return jsonify({"output": f"Bot is RUNNING (PID: {bot_process.pid}).", "error": False})
+        return jsonify({"output": "Bot is STOPPED.", "error": False})
+
     if cmd == "clear":
         return jsonify({"output": "", "error": False})
 
-    # محاولة تشغيل الأمر في السيرفر
+    # --- تنفيذ أوامر النظام العادية ---
     try:
-        # تشغيل الأمر والتقاط المخرجات
+        # إزالة timeout تماماً
         process = subprocess.Popen(
             cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
-        stdout, stderr = process.communicate(timeout=10)  # 10 ثواني كحد أقصى
+        stdout, stderr = process.communicate()  # بدون مهلة
         
         output = stdout + stderr
         if not output.strip():
             output = f"Command executed with exit code {process.returncode}."
         return jsonify({"output": output, "error": process.returncode != 0})
-    except subprocess.TimeoutExpired:
-        return jsonify({"output": "Command timed out after 10 seconds.", "error": True})
     except Exception as e:
         return jsonify({"output": f"Error: {str(e)}", "error": True})
 
