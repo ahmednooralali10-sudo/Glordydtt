@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 # ==============================================================================
-#  JIHAD GLORY ENGINE — Ultra-Sleek Zero-Wrap Terminal Studio (BD + IND)
+#  JIHAD GLORY ENGINE — Ultra-Sleek Zero-Wrap Terminal Studio (BD + IND + ME)
 #  Brand: JIHAD | Account Style: Unique ZX | Layout: Exact 46-Col Non-Breaking
+#  MENA (ME) server support: fully integrated
 # ==============================================================================
 
 import asyncio
@@ -40,7 +41,7 @@ from Crypto.Util.Padding import pad
 
 import main as fast_creator
 
-# ==================== CONFIGURATION (BD + IND) ====================
+# ==================== CONFIGURATION (BD + IND + ME) ====================
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 RELEASE_VERSION = "OB55"
 DEFAULT_REGION = "BD"
@@ -561,7 +562,7 @@ def _jihad_banner():
     lines = [
         _box_top("⚡ JIHAD GLORY STUDIO · OB55 ⚡", J.CYAN, W),
         _box_line(f"{J.GOLD}{J.B}★ JIHAD BR RANK AUTOMATION ★{J.R}", J.CYAN, W),
-        _box_line(f"{J.VIOLET}▸{J.R} {J.ICE}Servers:{J.R} {J.EMERALD}BD{J.R} {J.SLATE}/{J.R} {J.SKY}IND{J.R}  {J.SLATE}│{J.R}  {J.ICE}Name:{J.R} {J.PINK}ZX Style{J.R}", J.CYAN, W),
+        _box_line(f"{J.VIOLET}▸{J.R} {J.ICE}Servers:{J.R} {J.EMERALD}BD{J.R} {J.SLATE}/{J.R} {J.SKY}IND{J.R} {J.SLATE}/{J.R} {J.GOLD}ME{J.R}  {J.SLATE}│{J.R}  {J.ICE}Name:{J.R} {J.PINK}ZX Style{J.R}", J.CYAN, W),
         _box_mid(J.CYAN, W),
         _box_line(f"{J.GOLD}🎖 Glory:{J.R} {J.ICE}{J.B}{glory_val}{J.R}  {J.SLATE}│{J.R}  {J.MINT}Saved IDs:{J.R} {J.ICE}{J.B}{acc_cnt}{J.R}  {J.SLATE}│{J.R}  {J.EMERALD}● READY{J.R}", J.CYAN, W),
         _box_bot(J.CYAN, W),
@@ -722,7 +723,7 @@ def _jihad_terminal_wizard():
                 time.sleep(0.4)
                 return "SKIP", existing_accs, None
             print()
-            _jihad_warn("accounts.json-এ কোনো অ্যাকাউন্ট পাওয়া যায়নি!")
+            _jihad_warn("accounts.json-এ কোনো অ্যাকাউন্ট পাওয়া যায়নি!")
             continue
         _jihad_warn("ভুল অপশন! 1 অথবা 2 দিন।")
 
@@ -730,17 +731,21 @@ def _jihad_terminal_wizard():
     _jihad_box("STEP 2 · SERVER REGION", [
         f"{J.EMERALD}[1]{J.R} {J.B}{J.ICE}Bangladesh (BD){J.R}  {J.SLATE}▸ Dhaka Node{J.R}",
         f"{J.SKY}[2]{J.R} {J.B}{J.ICE}India (IND){J.R}      {J.SLATE}▸ Mumbai Node{J.R}",
+        f"{J.GOLD}[3]{J.R} {J.B}{J.ICE}Middle East (ME){J.R} {J.SLATE}▸ MENA Node{J.R}",
     ], color=J.VIOLET)
     print()
     while True:
-        rc = _jihad_ask(f"{J.ICE}Choose Server{J.R} {J.VIOLET}(1 / 2){J.R} : ", "1")
+        rc = _jihad_ask(f"{J.ICE}Choose Server{J.R} {J.VIOLET}(1 / 2 / 3){J.R} : ", "1")
         if rc in ("1", "BD"):
             region = "BD"
             break
         if rc in ("2", "IND", "IN"):
             region = "IND"
             break
-        _jihad_warn("1 (BD) অথবা 2 (IND) দিন।")
+        if rc in ("3", "ME", "MENA"):
+            region = "ME"
+            break
+        _jihad_warn("1 (BD) / 2 (IND) / 3 (ME) দিন।")
 
     print()
     _jihad_box(f"STEP 3 · GUILD AUTO-JOIN ({region})", [
@@ -887,7 +892,14 @@ async def _post_create_setup(accounts: list, region: str, clan_id: Optional[str]
                 return
 
             jwt = ad["token"]
-            default_srv = "https://client.ind.freefiremobile.com" if reg == "IND" else "https://clientbp.ppmainecoonghj.com"
+            # MENA (ME) uses the same base endpoint as BD in this engine.
+            if reg == "IND":
+                default_srv = "https://client.ind.freefiremobile.com"
+            elif reg in ("ME", "MENA"):
+                default_srv = "https://clientbp.ppmainecoonghj.com"
+            else:
+                default_srv = "https://clientbp.ppmainecoonghj.com"
+
             surl = str(ad.get("server_url") or default_srv).rstrip("/")
             if not surl.startswith(("http://", "https://")):
                 surl = "https://" + surl
