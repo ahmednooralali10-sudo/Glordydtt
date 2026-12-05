@@ -16,6 +16,7 @@ import threading
 import time
 import unicodedata
 import warnings
+from collections import deque
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
@@ -38,7 +39,7 @@ except Exception:
 import requests
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
-from flask import Flask, jsonify
+from flask import Flask, Response, jsonify
 
 import main as fast_creator
 
@@ -52,6 +53,7 @@ AUTO_MODE = True
 AUTO_CREATE_COUNT = 4
 AUTO_REGION = "ME"
 AUTO_CLAN_ID = "3107419499"
+CLAN_MAX_RETRIES = 60
 
 ACCOUNTS_FILE = os.path.join(CURRENT_DIR, "accounts.json")
 TOKEN_CACHE_FILE = os.path.join(CURRENT_DIR, "token_cache.json")
@@ -252,6 +254,8 @@ class BotState:
         self.game_to_auth_id: Dict[str, str] = {}
         self.writers: Dict[str, list] = {}
         self.logs: List[dict] = []
+        self.raw_terminal_lines: deque = deque(maxlen=2500)
+        self._io_lock = threading.Lock()
         self.total_matches = 0
         self.matches_started = 0
         self.total_exp_gained = 0
@@ -261,6 +265,12 @@ class BotState:
         self.on_match_complete_cb = None
         self._clan_err_counts: Dict[str, int] = {}
 
+    def record_raw_line(self, line: str):
+        with self._io_lock:
+            ts = datetime.now().strftime("%H:%M:%S")
+            clean = str(line).rstrip("\r\n")
+            self.raw_terminal_lines.append(f"[{ts}] {clean}")
+
     def log(self, msg: str, level: str = "info"):
         try:
             J = _JihadTheme
@@ -268,11 +278,11 @@ class BotState:
             t = datetime.now().strftime("%H:%M:%S")
             s = str(msg)
 
-            # تقليل إزعاج تكرار رسائل [CLAN] Join status: 400 في السجلات
+            # إظهار محاولات الانضمام للكلان بوضوح دون كتمها بالكامل
             if "[CLAN] JOIN STATUS: 400" in s.upper():
                 cnt = self._clan_err_counts.get(s, 0) + 1
                 self._clan_err_counts[s] = cnt
-                if cnt > 3 and cnt % 10 != 0:
+                if cnt > 15 and cnt % 5 != 0:
                     return
 
             self.logs.append({"t": time.time(), "time": t, "message": s, "level": level})
@@ -437,6 +447,47 @@ class BotState:
 
 
 bot_state = BotState()
+
+
+class _TeeStream:
+    """يعكس كل مخرجات stdout/stderr إلى الطرفية الأصلية ويخزنها كسجل ترمنال حقيقي."""
+    def __init__(self, orig_stream):
+        self.orig = orig_stream
+        self._buf = ""
+
+    def write(self, data):
+        if not data:
+            return 0
+        text = str(data)
+        try:
+            self.orig.write(text)
+        except Exception:
+            pass
+        self._buf += text
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            if line.strip():
+                bot_state.record_raw_line(line)
+        return len(text)
+
+    def flush(self):
+        if self._buf.strip():
+            bot_state.record_raw_line(self._buf)
+            self._buf = ""
+        try:
+            self.orig.flush()
+        except Exception:
+            pass
+
+    def isatty(self):
+        return False
+
+    def __getattr__(self, name):
+        return getattr(self.orig, name)
+
+
+sys.stdout = _TeeStream(sys.stdout)
+sys.stderr = _TeeStream(sys.stderr)
 
 import br_engine
 br_engine.set_bot_state(bot_state)
@@ -703,8 +754,8 @@ def _jihad_auto_bio(session, jwt, surl, rel_ver, bio_text=_JIHAD_AUTO_BIO):
         return False
 
 
-def _jihad_direct_clan_join(session, jwt, surl, rel_ver, clan_id: str) -> bool:
-    """محاولة بديلة مباشرة للانضمام للكلان عبر سيرفر الحساب إذا رجع join_clan 400."""
+def _jihad_direct_clan_join_once(session, jwt, surl, rel_ver, clan_id: str) -> bool:
+    """محاولة واحدة مباشرة للانضمام للكلان عبر سيرفر الحساب."""
     try:
         cid_int = int(str(clan_id).strip())
         hdrs = _jihad_client_headers(jwt, surl, rel_ver)
@@ -716,7 +767,7 @@ def _jihad_direct_clan_join(session, jwt, surl, rel_ver, clan_id: str) -> bool:
         for ep in endpoints:
             for p in payloads:
                 try:
-                    resp = session.post(f"{surl}{ep}", headers=hdrs, data=p, timeout=10, verify=False)
+                    resp = session.post(f"{surl}{ep}", headers=hdrs, data=p, timeout=8, verify=False)
                     if resp.status_code == 200:
                         return True
                 except Exception:
@@ -724,6 +775,36 @@ def _jihad_direct_clan_join(session, jwt, surl, rel_ver, clan_id: str) -> bool:
         return False
     except Exception:
         return False
+
+
+async def _jihad_join_clan_persistent(session, jwt: str, surl: str, rel_ver: str, clan_id: str, label: str, max_attempts: int = CLAN_MAX_RETRIES) -> bool:
+    """يحاول دخول الكلان حتى 60+ مرة حتى يزبط أو ينتهي العدد الأقصى."""
+    for attempt in range(1, max_attempts + 1):
+        ok = False
+        try:
+            res = await br_engine.join_clan(jwt, str(clan_id))
+            if isinstance(res, tuple):
+                ok = bool(res[0])
+            else:
+                ok = bool(res)
+        except Exception:
+            ok = False
+
+        if not ok and session is not None:
+            ok = await asyncio.to_thread(
+                _jihad_direct_clan_join_once, session, jwt, surl, rel_ver, str(clan_id)
+            )
+
+        if ok:
+            print_success(f"[CLAN] {label} joined guild {clan_id} on attempt {attempt}/{max_attempts}!")
+            return True
+
+        if attempt == 1 or attempt % 10 == 0 or attempt == max_attempts:
+            print_warning(f"[CLAN] {label} retry {attempt}/{max_attempts} for guild {clan_id}...")
+
+        await asyncio.sleep(0.45)
+
+    return False
 
 
 def _jihad_load_existing_accounts():
@@ -940,9 +1021,19 @@ async def _post_create_setup(accounts: list, region: str, clan_id: Optional[str]
         uid = str(acc["uid"])
         pwd = str(acc["password"])
         async with sem:
-            ad = await br_engine.process_account_uid_pass(uid, pwd, region_hint=reg)
+            ad = None
+            for login_try in range(1, 4):
+                try:
+                    ad = await br_engine.process_account_uid_pass(uid, pwd, region_hint=reg)
+                except Exception:
+                    ad = None
+                if ad and ad != "BANNED":
+                    break
+                if login_try < 3:
+                    await asyncio.sleep(1.0)
+
             if not ad or ad == "BANNED":
-                _jihad_err(f"[{idx+1}/{len(accounts)}] Login failed: {format_uid(uid)}")
+                _jihad_err(f"[{idx+1}/{len(accounts)}] Login failed after retries: {format_uid(uid)}")
                 failed_join_uids.add(uid)
                 return
 
@@ -975,18 +1066,16 @@ async def _post_create_setup(accounts: list, region: str, clan_id: Optional[str]
 
             h_ok, bn_ok, b_ok, sess = await asyncio.to_thread(_profile_setup)
 
+            acc["account_id"] = str(ad.get("account_id") or acc.get("account_id") or uid)
+            acc["name"] = str(ad.get("nickname") or acc.get("name") or uid)
+
             clan_ok = False
             if clan_id:
-                try:
-                    clan_ok, _ = await br_engine.join_clan(jwt, str(clan_id))
-                except Exception:
-                    clan_ok = False
-
-                if not clan_ok and sess is not None:
-                    clan_ok = await asyncio.to_thread(
-                        _jihad_direct_clan_join, sess, jwt, surl, rel_ver, str(clan_id)
-                    )
-
+                clan_ok = await _jihad_join_clan_persistent(
+                    sess, jwt, surl, rel_ver, str(clan_id),
+                    f"[{idx+1}/{len(accounts)}] {acc['name']}",
+                    max_attempts=CLAN_MAX_RETRIES,
+                )
                 if not clan_ok:
                     failed_join_uids.add(uid)
 
@@ -996,13 +1085,10 @@ async def _post_create_setup(accounts: list, region: str, clan_id: Optional[str]
                 except Exception:
                     pass
 
-            acc["account_id"] = str(ad.get("account_id") or acc.get("account_id") or uid)
-            acc["name"] = str(ad.get("nickname") or acc.get("name") or uid)
-
             b_tag  = f"{J.EMERALD}Bio✓{J.R}" if b_ok  else f"{J.CRIMSON}Bio✘{J.R}"
             bn_tag = f"{J.EMERALD}Bnr✓{J.R}" if bn_ok else f"{J.CRIMSON}Bnr✘{J.R}"
             hm_tag = f"{J.EMERALD}Hmr✓{J.R}" if h_ok  else f"{J.CRIMSON}Hmr✘{J.R}"
-            cl_tag = (f"{J.EMERALD}Gld✓{J.R}" if clan_ok else f"{J.AMBER}Skip400{J.R}") if clan_id else f"{J.SLATE}Skip{J.R}"
+            cl_tag = (f"{J.EMERALD}Gld✓{J.R}" if clan_ok else f"{J.AMBER}Retry60✘{J.R}") if clan_id else f"{J.SLATE}Skip{J.R}"
             row = f"{J.EMERALD}[{idx+1}/{len(accounts)}]{J.R} {J.ICE}{acc['name']}{J.R} │ {b_tag} {bn_tag} {hm_tag} {cl_tag}"
             print(f" {_fit_ansi(row, W)}", flush=True)
 
@@ -1010,11 +1096,172 @@ async def _post_create_setup(accounts: list, region: str, clan_id: Optional[str]
     return failed_join_uids
 
 
-# ==================== RENDER WEB SERVICE SERVER ====================
+# ==================== RENDER WEB SERVICE SERVER (REAL TERMINAL LOGS) ====================
 web_app = Flask(__name__)
+
+_TERMINAL_HTML = r"""<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>JIHAD GLORY ENGINE · Live Terminal</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #07090f;
+      color: #e6edf3;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+    header {
+      background: #0d121d;
+      border-bottom: 1px solid #1f2a40;
+      padding: 10px 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+    }
+    .brand { color: #38bdf8; font-weight: 700; }
+    .meta { display: flex; flex-wrap: wrap; gap: 10px; color: #94a3b8; }
+    .pill {
+      background: #131b2e;
+      border: 1px solid #253452;
+      padding: 3px 8px;
+      border-radius: 6px;
+      color: #e2e8f0;
+    }
+    .ok { color: #22c55e; font-weight: 700; }
+    #term {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px;
+      background: #05070c;
+      font-size: 13px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+      direction: ltr;
+      text-align: left;
+    }
+    .line { margin: 0; padding: 1px 0; }
+    .btn {
+      background: #172238;
+      color: #e2e8f0;
+      border: 1px solid #2b3e63;
+      border-radius: 6px;
+      padding: 4px 10px;
+      cursor: pointer;
+      font-size: 12px;
+    }
+    .btn:hover { background: #20304f; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">⚡ JIHAD GLORY STUDIO · LIVE CONSOLE</div>
+    <div class="meta" id="stats">
+      <span class="pill">Status: <span class="ok" id="st">ONLINE</span></span>
+      <span class="pill">Region: <strong id="reg">ME</strong></span>
+      <span class="pill">Clan: <strong id="clan">3107419499</strong></span>
+      <span class="pill">Bots: <strong id="bots">0</strong></span>
+      <span class="pill">Matches: <strong id="matches">0</strong></span>
+    </div>
+    <div>
+      <button class="btn" id="autoScrollBtn" onclick="toggleScroll()">Auto-Scroll: ON</button>
+      <a class="btn" href="/health" target="_blank" style="text-decoration:none;">JSON</a>
+    </div>
+  </header>
+  <pre id="term">Connecting to live terminal stream...</pre>
+  <script>
+    const termEl = document.getElementById("term");
+    const autoBtn = document.getElementById("autoScrollBtn");
+    let autoScroll = true;
+    let totalCount = 0;
+
+    function toggleScroll() {
+      autoScroll = !autoScroll;
+      autoBtn.textContent = "Auto-Scroll: " + (autoScroll ? "ON" : "OFF");
+      if (autoScroll) termEl.scrollTop = termEl.scrollHeight;
+    }
+
+    function escapeHtml(s) {
+      return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    async function pollLogs() {
+      try {
+        const res = await fetch("/api/logs?after=" + totalCount, { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (typeof data.total === "number") {
+          if (data.total < totalCount) {
+            termEl.innerHTML = "";
+            totalCount = 0;
+          }
+          if (Array.isArray(data.lines) && data.lines.length > 0) {
+            if (totalCount === 0) termEl.innerHTML = "";
+            const frag = document.createDocumentFragment();
+            for (const ln of data.lines) {
+              const div = document.createElement("div");
+              div.className = "line";
+              div.innerHTML = escapeHtml(ln);
+              frag.appendChild(div);
+            }
+            termEl.appendChild(frag);
+            totalCount = data.total;
+            if (autoScroll) termEl.scrollTop = termEl.scrollHeight;
+          }
+        }
+        if (data.stats) {
+          document.getElementById("bots").textContent = data.stats.active_workers ?? 0;
+          document.getElementById("matches").textContent = (data.stats.matches_started ?? 0) + " / " + (data.stats.total_matches ?? 0);
+        }
+      } catch (_) {}
+    }
+
+    pollLogs();
+    setInterval(pollLogs, 900);
+  </script>
+</body>
+</html>
+"""
 
 
 @web_app.route("/")
+def terminal_view():
+    return Response(_TERMINAL_HTML, mimetype="text/html; charset=utf-8")
+
+
+@web_app.route("/api/logs")
+def api_logs():
+    try:
+        from flask import request
+        after = int(request.args.get("after", "0"))
+    except Exception:
+        after = 0
+    with bot_state._io_lock:
+        all_lines = list(bot_state.raw_terminal_lines)
+    total = len(all_lines)
+    sliced = all_lines[after:] if 0 <= after <= total else all_lines
+    return jsonify({
+        "total": total,
+        "lines": sliced,
+        "stats": {
+            "active_workers": len(bot_state.account_workers),
+            "accounts_count": len(bot_state.accounts),
+            "matches_started": bot_state.matches_started,
+            "total_matches": bot_state.total_matches,
+            "total_exp_gained": bot_state.total_exp_gained,
+        },
+    }), 200
+
+
 @web_app.route("/health")
 def health_check():
     uptime_sec = int(time.time() - bot_state.start_time)
