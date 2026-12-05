@@ -259,6 +259,7 @@ class BotState:
         self.start_time = time.time()
         self.paused: set = set()
         self.on_match_complete_cb = None
+        self._clan_err_counts: Dict[str, int] = {}
 
     def log(self, msg: str, level: str = "info"):
         try:
@@ -266,6 +267,14 @@ class BotState:
             W = _term_box_width()
             t = datetime.now().strftime("%H:%M:%S")
             s = str(msg)
+
+            # تقليل إزعاج تكرار رسائل [CLAN] Join status: 400 في السجلات
+            if "[CLAN] JOIN STATUS: 400" in s.upper():
+                cnt = self._clan_err_counts.get(s, 0) + 1
+                self._clan_err_counts[s] = cnt
+                if cnt > 3 and cnt % 10 != 0:
+                    return
+
             self.logs.append({"t": time.time(), "time": t, "message": s, "level": level})
             if len(self.logs) > 600:
                 self.logs = self.logs[-600:]
@@ -694,6 +703,29 @@ def _jihad_auto_bio(session, jwt, surl, rel_ver, bio_text=_JIHAD_AUTO_BIO):
         return False
 
 
+def _jihad_direct_clan_join(session, jwt, surl, rel_ver, clan_id: str) -> bool:
+    """محاولة بديلة مباشرة للانضمام للكلان عبر سيرفر الحساب إذا رجع join_clan 400."""
+    try:
+        cid_int = int(str(clan_id).strip())
+        hdrs = _jihad_client_headers(jwt, surl, rel_ver)
+        payloads = [
+            bytes.fromhex(encrypt_aes(create_proto({1: cid_int}).hex())),
+            bytes.fromhex(encrypt_aes(create_proto({1: cid_int, 2: 1}).hex())),
+        ]
+        endpoints = ["/JoinClan", "/RequestJoinClan", "/ApplyClan"]
+        for ep in endpoints:
+            for p in payloads:
+                try:
+                    resp = session.post(f"{surl}{ep}", headers=hdrs, data=p, timeout=10, verify=False)
+                    if resp.status_code == 200:
+                        return True
+                except Exception:
+                    continue
+        return False
+    except Exception:
+        return False
+
+
 def _jihad_load_existing_accounts():
     if not os.path.exists(ACCOUNTS_FILE):
         return []
@@ -915,7 +947,6 @@ async def _post_create_setup(accounts: list, region: str, clan_id: Optional[str]
                 return
 
             jwt = ad["token"]
-            # MENA (ME) uses the same base endpoint as BD in this engine.
             if reg == "IND":
                 default_srv = "https://client.ind.freefiremobile.com"
             elif reg in ("ME", "MENA"):
@@ -934,20 +965,36 @@ async def _post_create_setup(accounts: list, region: str, clan_id: Optional[str]
                     h_ok = _jihad_auto_homer(sess, jwt, surl, rel_ver)
                     bn_ok = _jihad_auto_banner(sess, jwt, surl, rel_ver)
                     b_ok = _jihad_auto_bio(sess, jwt, surl, rel_ver, _JIHAD_AUTO_BIO)
-                    return h_ok, bn_ok, b_ok
-                finally:
+                    return h_ok, bn_ok, b_ok, sess
+                except Exception:
                     try:
                         sess.close()
                     except Exception:
                         pass
+                    return False, False, False, None
 
-            h_ok, bn_ok, b_ok = await asyncio.to_thread(_profile_setup)
+            h_ok, bn_ok, b_ok, sess = await asyncio.to_thread(_profile_setup)
 
             clan_ok = False
             if clan_id:
-                clan_ok, _ = await br_engine.join_clan(jwt, str(clan_id))
+                try:
+                    clan_ok, _ = await br_engine.join_clan(jwt, str(clan_id))
+                except Exception:
+                    clan_ok = False
+
+                if not clan_ok and sess is not None:
+                    clan_ok = await asyncio.to_thread(
+                        _jihad_direct_clan_join, sess, jwt, surl, rel_ver, str(clan_id)
+                    )
+
                 if not clan_ok:
                     failed_join_uids.add(uid)
+
+            if sess is not None:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
 
             acc["account_id"] = str(ad.get("account_id") or acc.get("account_id") or uid)
             acc["name"] = str(ad.get("nickname") or acc.get("name") or uid)
@@ -955,7 +1002,7 @@ async def _post_create_setup(accounts: list, region: str, clan_id: Optional[str]
             b_tag  = f"{J.EMERALD}Bio✓{J.R}" if b_ok  else f"{J.CRIMSON}Bio✘{J.R}"
             bn_tag = f"{J.EMERALD}Bnr✓{J.R}" if bn_ok else f"{J.CRIMSON}Bnr✘{J.R}"
             hm_tag = f"{J.EMERALD}Hmr✓{J.R}" if h_ok  else f"{J.CRIMSON}Hmr✘{J.R}"
-            cl_tag = (f"{J.EMERALD}Gld✓{J.R}" if clan_ok else f"{J.AMBER}Retry{J.R}") if clan_id else f"{J.SLATE}Skip{J.R}"
+            cl_tag = (f"{J.EMERALD}Gld✓{J.R}" if clan_ok else f"{J.AMBER}Skip400{J.R}") if clan_id else f"{J.SLATE}Skip{J.R}"
             row = f"{J.EMERALD}[{idx+1}/{len(accounts)}]{J.R} {J.ICE}{acc['name']}{J.R} │ {b_tag} {bn_tag} {hm_tag} {cl_tag}"
             print(f" {_fit_ansi(row, W)}", flush=True)
 
